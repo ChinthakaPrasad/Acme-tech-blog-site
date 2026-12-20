@@ -1,0 +1,190 @@
+name: Prod Deployment (Windows self-hosted, CMD)
+
+on:
+  push:
+    branches: [acme-prod]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-acme-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, Windows, X64]
+    environment: Prod data
+
+    env:
+      APP_DIR_NAME: ${{ vars.APP_DIR_NAME || 'acme' }}
+      PUBLIC_DIR_NAME: ${{ vars.PUBLIC_DIR_NAME || 'public_html' }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Verify local PHP and Composer
+        shell: cmd
+        run: |
+          where php
+          if errorlevel 1 (
+            echo ::error::PHP is not available in the runner PATH
+            exit /b 1
+          )
+
+          where composer
+          if errorlevel 1 (
+            echo ::error::Composer is not available in the runner PATH
+            exit /b 1
+          )
+
+          php -r "if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80400) { fwrite(STDERR, 'PHP 8.3 is required; found ' . PHP_VERSION . PHP_EOL); exit(1); } echo 'PHP version: ' . PHP_VERSION . PHP_EOL;"
+          if errorlevel 1 exit /b 1
+
+          php -r "$required = ['mbstring','intl','bcmath','pdo_mysql','gd','zip','xml','curl']; $missing = array_diff($required, get_loaded_extensions()); if ($missing) { fwrite(STDERR, 'Missing PHP extensions: ' . implode(', ', $missing) . PHP_EOL); exit(1); } echo 'Required PHP extensions are available.' . PHP_EOL;"
+          if errorlevel 1 exit /b 1
+
+          composer --version
+          if errorlevel 1 exit /b 1
+
+      - name: Install PHP dependencies (production only)
+
+        shell: cmd
+        env:
+          APP_ENV: production
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync
+          DB_CONNECTION: sqlite
+          DB_DATABASE: ':memory:'
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+        run: |
+          for /f "delims=" %%K in ('php -r "echo base64_encode(random_bytes(32));"') do set "APP_KEY=base64:%%K"
+          if not defined APP_KEY (
+            echo ::error::Could not generate temporary APP_KEY
+            exit /b 1
+          )
+          composer install --no-dev --prefer-dist --no-progress --no-interaction --optimize-autoloader
+          if errorlevel 1 exit /b 1
+          php artisan filament:assets
+          if errorlevel 1 exit /b 1
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Build front-end assets
+        shell: cmd
+        run: |
+          npm ci
+          if errorlevel 1 exit /b 1
+          npm run build
+          if errorlevel 1 exit /b 1
+
+      - name: Stage files for upload
+        shell: cmd
+        run: |
+          set "SRC=%GITHUB_WORKSPACE%"
+          set "STAGE=%RUNNER_TEMP%\stage"
+          set "APP=%RUNNER_TEMP%\stage\%APP_DIR_NAME%"
+          set "PUB=%RUNNER_TEMP%\stage\%PUBLIC_DIR_NAME%"
+          if not exist "%APP%" mkdir "%APP%"
+          if not exist "%PUB%" mkdir "%PUB%"
+
+          robocopy "%SRC%" "%APP%" /E /NFL /NDL /NJH /NJS /NP /XD "%SRC%\.git" "%SRC%\.github" "%SRC%\node_modules" "%SRC%\tests" "%SRC%\public" "%SRC%\workflow-backup" "%SRC%\storage\logs" "%SRC%\storage\pail" "%SRC%\storage\framework\cache" "%SRC%\storage\framework\sessions" "%SRC%\storage\framework\views" "%SRC%\storage\app\public" /XF ".env*" "phpunit.xml" "*.sqlite"
+          if errorlevel 8 exit /b 1
+
+          for %%D in ("bootstrap\cache" "storage\app\public" "storage\framework\cache\data" "storage\framework\sessions" "storage\framework\views" "storage\logs") do (
+            if not exist "%APP%\%%~D" mkdir "%APP%\%%~D"
+            if not exist "%APP%\%%~D\.gitkeep" type nul > "%APP%\%%~D\.gitkeep"
+          )
+
+          robocopy "%SRC%\public" "%PUB%" /E /NFL /NDL /NJH /NJS /NP /XD "%SRC%\public\storage" /XF "hot" "index.php"
+          if errorlevel 8 exit /b 1
+
+          php -r "eval(base64_decode('JGFwcERpciA9IGdldGVudignQVBQX0RJUl9OQU1FJyk7CiRwdWIgPSBnZXRlbnYoJ1JVTk5FUl9URU1QJykgLiBESVJFQ1RPUllfU0VQQVJBVE9SIC4gJ3N0YWdlJyAuIERJUkVDVE9SWV9TRVBBUkFUT1IgLiBnZXRlbnYoJ1BVQkxJQ19ESVJfTkFNRScpOwokaW5kZXggPSA8PDwnUEhQJwo8P3BocAoKdXNlIElsbHVtaW5hdGVcRm91bmRhdGlvblxBcHBsaWNhdGlvbjsKdXNlIElsbHVtaW5hdGVcSHR0cFxSZXF1ZXN0OwoKZGVmaW5lKCdMQVJBVkVMX1NUQVJUJywgbWljcm90aW1lKHRydWUpKTsKCi8vIFRoZSBhcHBsaWNhdGlvbiBsaXZlcyBuZXh0IHRvIHRoaXMgd2ViIGZvbGRlciwgbm90IGluc2lkZSBpdC4KJGxhcmF2ZWwgPSBfX0RJUl9fLicvLi4vX19BUFBfRElSX18nOwoKaWYgKGZpbGVfZXhpc3RzKCRtYWludGVuYW5jZSA9ICRsYXJhdmVsLicvc3RvcmFnZS9mcmFtZXdvcmsvbWFpbnRlbmFuY2UucGhwJykpIHsKICAgIHJlcXVpcmUgJG1haW50ZW5hbmNlOwp9CgpyZXF1aXJlICRsYXJhdmVsLicvdmVuZG9yL2F1dG9sb2FkLnBocCc7CgovKiogQHZhciBBcHBsaWNhdGlvbiAkYXBwICovCiRhcHAgPSByZXF1aXJlX29uY2UgJGxhcmF2ZWwuJy9ib290c3RyYXAvYXBwLnBocCc7CiRhcHAtPnVzZVB1YmxpY1BhdGgoX19ESVJfXyk7CgokYXBwLT5oYW5kbGVSZXF1ZXN0KFJlcXVlc3Q6OmNhcHR1cmUoKSk7ClBIUDsKJGluZGV4ID0gc3RyX3JlcGxhY2UoJ19fQVBQX0RJUl9fJywgJGFwcERpciwgJGluZGV4KTsKaWYgKGZpbGVfcHV0X2NvbnRlbnRzKCRwdWIgLiBESVJFQ1RPUllfU0VQQVJBVE9SIC4gJ2luZGV4LnBocCcsICRpbmRleCkgPT09IGZhbHNlKSB7CiAgICBmd3JpdGUoU1RERVJSLCAiVW5hYmxlIHRvIHdyaXRlIHB1YmxpYyBpbmRleC5waHBcbiIpOwogICAgZXhpdCgxKTsKfQ=='));"
+          if errorlevel 1 exit /b 1
+
+      - name: Generate production .env from secrets
+        shell: cmd
+        env:
+          S_APP_KEY: ${{ secrets.APP_KEY }}
+          S_DB_DATABASE: ${{ secrets.DB_DATABASE }}
+          S_DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          S_DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          S_MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          S_MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          V_APP_URL: ${{ vars.APP_URL }}
+          V_APP_NAME: ${{ vars.APP_NAME || 'Acme Tech' }}
+          V_DB_HOST: ${{ vars.DB_HOST || 'localhost' }}
+          V_DB_PORT: ${{ vars.DB_PORT || '3306' }}
+          V_MAIL_HOST: ${{ vars.MAIL_HOST }}
+          V_MAIL_PORT: ${{ vars.MAIL_PORT || '587' }}
+          V_MAIL_FROM_ADDRESS: ${{ vars.MAIL_FROM_ADDRESS || 'info@example.com' }}
+        run: |
+          php -r "eval(base64_decode('JHJlcXVpcmVkID0gWydTX0FQUF9LRVknLCAnU19EQl9EQVRBQkFTRScsICdTX0RCX1VTRVJOQU1FJywgJ1NfREJfUEFTU1dPUkQnLCAnU19NQUlMX1VTRVJOQU1FJywgJ1NfTUFJTF9QQVNTV09SRCcsICdWX0FQUF9VUkwnLCAnVl9NQUlMX0hPU1QnXTsKJG1pc3NpbmcgPSBbXTsKZm9yZWFjaCAoJHJlcXVpcmVkIGFzICRuYW1lKSB7CiAgICAkdmFsdWUgPSBnZXRlbnYoJG5hbWUpOwogICAgaWYgKCR2YWx1ZSA9PT0gZmFsc2UgfHwgJHZhbHVlID09PSAnJykgJG1pc3NpbmdbXSA9IHN1YnN0cigkbmFtZSwgMik7Cn0KaWYgKCRtaXNzaW5nKSB7CiAgICBmd3JpdGUoU1RERVJSLCAiOjplcnJvcjo6TWlzc2luZyBHaXRIdWIgc2VjcmV0cy92YXJpYWJsZXM6ICIgLiBpbXBsb2RlKCcgJywgJG1pc3NpbmcpIC4gIlxuIik7CiAgICBleGl0KDEpOwp9CmlmICghc3RyX3N0YXJ0c193aXRoKGdldGVudignU19BUFBfS0VZJyksICdiYXNlNjQ6JykpIHsKICAgIGZ3cml0ZShTVERFUlIsICI6OmVycm9yOjpBUFBfS0VZIG11c3Qgc3RhcnQgd2l0aCBiYXNlNjQ6XG4iKTsgZXhpdCgxKTsKfQppZiAoIXN0cl9zdGFydHNfd2l0aChnZXRlbnYoJ1ZfQVBQX1VSTCcpLCAnaHR0cHM6Ly8nKSkgewogICAgZndyaXRlKFNUREVSUiwgIjo6ZXJyb3I6OkFQUF9VUkwgbXVzdCBzdGFydCB3aXRoIGh0dHBzOi8vXG4iKTsgZXhpdCgxKTsKfQpmb3JlYWNoIChbJ1NfREJfREFUQUJBU0UnLCdTX0RCX1VTRVJOQU1FJywnU19EQl9QQVNTV09SRCcsJ1NfTUFJTF9VU0VSTkFNRScsJ1NfTUFJTF9QQVNTV09SRCddIGFzICRuYW1lKSB7CiAgICBpZiAocHJlZ19tYXRjaCgnL1tcclxuXS8nLCBnZXRlbnYoJG5hbWUpKSkgewogICAgICAgIGZ3cml0ZShTVERFUlIsICI6OmVycm9yOjoiIC4gc3Vic3RyKCRuYW1lLCAyKSAuICIgbXVzdCBiZSBhIHNpbmdsZSBsaW5lXG4iKTsgZXhpdCgxKTsKICAgIH0KfQpmdW5jdGlvbiBkb3RlbnZWYWx1ZSgkdmFsdWUpIHsKICAgICR2YWx1ZSA9IHN0cl9yZXBsYWNlKFsnXFwnLCAnIicsICckJ10sIFsnXFxcXCcsICdcXCInLCAnXFwkJ10sIChzdHJpbmcpJHZhbHVlKTsKICAgIHJldHVybiAnIicgLiAkdmFsdWUgLiAnIic7Cn0KJGFwcE5hbWUgPSBnZXRlbnYoJ1ZfQVBQX05BTUUnKTsKaWYgKCRhcHBOYW1lID09PSBmYWxzZSB8fCAkYXBwTmFtZSA9PT0gJycpICRhcHBOYW1lID0gJ0x1bWl6ZWMnOwokZGJIb3N0ID0gZ2V0ZW52KCdWX0RCX0hPU1QnKTsgaWYgKCRkYkhvc3QgPT09IGZhbHNlIHx8ICRkYkhvc3QgPT09ICcnKSAkZGJIb3N0ID0gJ2xvY2FsaG9zdCc7CiRkYlBvcnQgPSBnZXRlbnYoJ1ZfREJfUE9SVCcpOyBpZiAoJGRiUG9ydCA9PT0gZmFsc2UgfHwgJGRiUG9ydCA9PT0gJycpICRkYlBvcnQgPSAnMzMwNic7CiRtYWlsUG9ydCA9IGdldGVudignVl9NQUlMX1BPUlQnKTsgaWYgKCRtYWlsUG9ydCA9PT0gZmFsc2UgfHwgJG1haWxQb3J0ID09PSAnJykgJG1haWxQb3J0ID0gJzU4Nyc7CiRtYWlsRnJvbSA9IGdldGVudignVl9NQUlMX0ZST01fQUREUkVTUycpOyBpZiAoJG1haWxGcm9tID09PSBmYWxzZSB8fCAkbWFpbEZyb20gPT09ICcnKSAkbWFpbEZyb20gPSAnaW5mb0BsdW1pemVjLmNvbSc7CiRsaW5lcyA9IFsKICAgICdBUFBfTkFNRT0nIC4gZG90ZW52VmFsdWUoJGFwcE5hbWUpLAogICAgJ0FQUF9FTlY9cHJvZHVjdGlvbicsCiAgICAnQVBQX0tFWT0nIC4gZG90ZW52VmFsdWUoZ2V0ZW52KCdTX0FQUF9LRVknKSksCiAgICAnQVBQX0RFQlVHPWZhbHNlJywKICAgICdBUFBfVVJMPScgLiBkb3RlbnZWYWx1ZShnZXRlbnYoJ1ZfQVBQX1VSTCcpKSwKICAgICdBUFBfTE9DQUxFPWVuJywKICAgICdBUFBfRkFMTEJBQ0tfTE9DQUxFPWVuJywKICAgICdBUFBfTUFJTlRFTkFOQ0VfRFJJVkVSPWZpbGUnLAogICAgJ0JDUllQVF9ST1VORFM9MTInLAogICAgJ0xPR19DSEFOTkVMPXN0YWNrJywKICAgICdMT0dfU1RBQ0s9ZGFpbHknLAogICAgJ0xPR19ERVBSRUNBVElPTlNfQ0hBTk5FTD1udWxsJywKICAgICdMT0dfTEVWRUw9d2FybmluZycsCiAgICAnREJfQ09OTkVDVElPTj1teXNxbCcsCiAgICAnREJfSE9TVD0nIC4gZG90ZW52VmFsdWUoJGRiSG9zdCksCiAgICAnREJfUE9SVD0nIC4gZG90ZW52VmFsdWUoJGRiUG9ydCksCiAgICAnREJfREFUQUJBU0U9JyAuIGRvdGVudlZhbHVlKGdldGVudignU19EQl9EQVRBQkFTRScpKSwKICAgICdEQl9VU0VSTkFNRT0nIC4gZG90ZW52VmFsdWUoZ2V0ZW52KCdTX0RCX1VTRVJOQU1FJykpLAogICAgJ0RCX1BBU1NXT1JEPScgLiBkb3RlbnZWYWx1ZShnZXRlbnYoJ1NfREJfUEFTU1dPUkQnKSksCiAgICAnU0VTU0lPTl9EUklWRVI9ZGF0YWJhc2UnLAogICAgJ1NFU1NJT05fTElGRVRJTUU9NjAnLAogICAgJ1NFU1NJT05fRU5DUllQVD10cnVlJywKICAgICdTRVNTSU9OX1NFQ1VSRV9DT09LSUU9dHJ1ZScsCiAgICAnU0VTU0lPTl9IVFRQX09OTFk9dHJ1ZScsCiAgICAnU0VTU0lPTl9TQU1FX1NJVEU9bGF4JywKICAgICdTRVNTSU9OX1BBVEg9LycsCiAgICAnU0VTU0lPTl9ET01BSU49bnVsbCcsCiAgICAnQlJPQURDQVNUX0NPTk5FQ1RJT049bG9nJywKICAgICdGSUxFU1lTVEVNX0RJU0s9bG9jYWwnLAogICAgJ1FVRVVFX0NPTk5FQ1RJT049ZGF0YWJhc2UnLAogICAgJ0NBQ0hFX1NUT1JFPWRhdGFiYXNlJywKICAgICdNQUlMX01BSUxFUj1zbXRwJywKICAgICdNQUlMX1NDSEVNRT1udWxsJywKICAgICdNQUlMX0hPU1Q9JyAuIGRvdGVudlZhbHVlKGdldGVudignVl9NQUlMX0hPU1QnKSksCiAgICAnTUFJTF9QT1JUPScgLiBkb3RlbnZWYWx1ZSgkbWFpbFBvcnQpLAogICAgJ01BSUxfVVNFUk5BTUU9JyAuIGRvdGVudlZhbHVlKGdldGVudignU19NQUlMX1VTRVJOQU1FJykpLAogICAgJ01BSUxfUEFTU1dPUkQ9JyAuIGRvdGVudlZhbHVlKGdldGVudignU19NQUlMX1BBU1NXT1JEJykpLAogICAgJ01BSUxfRlJPTV9BRERSRVNTPScgLiBkb3RlbnZWYWx1ZSgkbWFpbEZyb20pLAogICAgJ01BSUxfRlJPTV9OQU1FPSIke0FQUF9OQU1FfSInLAogICAgJ1ZJVEVfQVBQX05BTUU9IiR7QVBQX05BTUV9IicKXTsKJGVudkZpbGUgPSBnZXRlbnYoJ1JVTk5FUl9URU1QJykgLiBESVJFQ1RPUllfU0VQQVJBVE9SIC4gJ3N0YWdlJyAuIERJUkVDVE9SWV9TRVBBUkFUT1IgLiBnZXRlbnYoJ0FQUF9ESVJfTkFNRScpIC4gRElSRUNUT1JZX1NFUEFSQVRPUiAuICcuZW52JzsKaWYgKGZpbGVfcHV0X2NvbnRlbnRzKCRlbnZGaWxlLCBpbXBsb2RlKFBIUF9FT0wsICRsaW5lcykgLiBQSFBfRU9MKSA9PT0gZmFsc2UpIHsKICAgIGZ3cml0ZShTVERFUlIsICJVbmFibGUgdG8gd3JpdGUgcHJvZHVjdGlvbiAuZW52XG4iKTsgZXhpdCgxKTsKfQplY2hvICI6OmFkZC1tYXNrOjoiIC4gZ2V0ZW52KCdTX0FQUF9LRVknKSAuICJcbiI7CmVjaG8gIjo6YWRkLW1hc2s6OiIgLiBnZXRlbnYoJ1NfREJfUEFTU1dPUkQnKSAuICJcbiI7CmVjaG8gIjo6YWRkLW1hc2s6OiIgLiBnZXRlbnYoJ1NfTUFJTF9QQVNTV09SRCcpIC4gIlxuIjsKZWNobyAiLmVudiB3cml0dGVuICgiIC4gY291bnQoJGxpbmVzKSAuICIgbGluZXMpXG4iOw=='));"
+          if errorlevel 1 exit /b 1
+
+      - name: Sanity checks before upload
+        shell: cmd
+        run: |
+          set "STAGE=%RUNNER_TEMP%\stage"
+          set "APP=%RUNNER_TEMP%\stage\%APP_DIR_NAME%"
+          set "PUB=%RUNNER_TEMP%\stage\%PUBLIC_DIR_NAME%"
+
+          if not exist "%APP%\vendor\autoload.php" (echo ::error::Missing vendor autoload & exit /b 1)
+          if not exist "%APP%\bootstrap\app.php" (echo ::error::Missing bootstrap app & exit /b 1)
+          if not exist "%APP%\.env" (echo ::error::Missing generated .env & exit /b 1)
+          if not exist "%PUB%\build\manifest.json" (echo ::error::Missing Vite manifest & exit /b 1)
+          if not exist "%PUB%\index.php" (echo ::error::Missing public index.php & exit /b 1)
+
+          findstr /B /C:"<?php" "%PUB%\index.php" >nul
+          if errorlevel 1 (echo ::error::index.php must start with PHP opening tag & exit /b 1)
+
+          php -l "%PUB%\index.php"
+          if errorlevel 1 exit /b 1
+
+          for /r "%PUB%" %%F in (.env*) do (
+            echo ::error::An .env file was found inside the web folder
+            exit /b 1
+          )
+
+          for /r "%STAGE%" %%F in (.env*) do (
+            echo(%%~fF| findstr /I /C:"\vendor\" >nul
+            if errorlevel 1 if /I not "%%~fF"=="%APP%\.env" (
+              echo ::error::Unexpected .env file found in staging folder
+              exit /b 1
+            )
+          )
+
+      - name: Upload to shared hosting (FTPS)
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ${{ vars.FTP_PROTOCOL || 'ftps' }}
+          port: ${{ vars.FTP_PORT || 21 }}
+          local-dir: ${{ runner.temp }}/stage/
+          server-dir: ${{ vars.FTP_SERVER_DIR || '/' }}
+          state-name: .ftp-deploy-sync-state.json
+          log-level: standard
+
+      - name: Remove staged files (contains production .env)
+        if: always()
+        shell: cmd
+        run: |
+          if exist "%RUNNER_TEMP%\stage" rmdir /s /q "%RUNNER_TEMP%\stage"
+          echo Staged files removed.
+
+      - name: Summary
+        shell: cmd
+        run: |
+          set "SHORT_SHA=%GITHUB_SHA:~0,7%"
+          echo ### Deployed `%SHORT_SHA%` from `acme-prod`>> "%GITHUB_STEP_SUMMARY%"
+          echo - App folder: `%APP_DIR_NAME%/`  Web folder: `%PUBLIC_DIR_NAME%/`>> "%GITHUB_STEP_SUMMARY%"
+          echo - If this release has new migrations, run `php artisan migrate --force` on the server.>> "%GITHUB_STEP_SUMMARY%"
