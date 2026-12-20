@@ -28,18 +28,9 @@ _ide_helper.php
 Homestead.json
 Homestead.yaml
 Thumbs.db
+# Docs, AI-assistant and task files stay local (README.md is committed)
 *.md
-CLAUDE.md
-AGENTS.md
-/.claude/
-/tasks/
-/tasks.md
-/TASKS.md
-*tasks*.md
-PROJECT_PLAN.md
-
-# Docs, AI-assistant and task files (kept local)
-*.md
+!README.md
 CLAUDE.md
 AGENTS.md
 /.claude/
